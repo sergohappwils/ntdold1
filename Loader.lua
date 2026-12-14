@@ -10,7 +10,7 @@
       Loader automatically falls back to local workspace / cache files.
 ]]
 
-local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/fntdscripts/main/"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/ntdold1/refs/heads/main/"
 
 local ENV = (getgenv and getgenv()) or _G
 
