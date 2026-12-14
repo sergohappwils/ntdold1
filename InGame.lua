@@ -490,6 +490,7 @@ local function resolveGameDeps(maxWaitSec)
                 StopSettingsRemote = StopSettingsRemote or MiscRemotes:FindFirstChild("StopSettings")
                 GameSpeedRemote = GameSpeedRemote or MiscRemotes:FindFirstChild("GameSpeed")
                 UnitManagerRemote = UnitManagerRemote or MiscRemotes:FindFirstChild("UnitManager")
+                Hub.MaxPlacementRemote = Hub.MaxPlacementRemote or MiscRemotes:FindFirstChild("MaxPlacement")
             end
         end
 
@@ -1582,7 +1583,7 @@ local function executePlaceStep(step, token)
         if os.clock() >= depDeadline then
             break
         end
-        task.wait(0.15)
+        task.wait(0.08)
     end
 
     if not SummonTowerRemote then
@@ -1618,7 +1619,7 @@ local function executePlaceStep(step, token)
         if getMapAnchorCFrame(step.anchorKind) ~= nil then
             break
         end
-        task.wait(0.1)
+        task.wait(0.08)
     end
 
     local desiredVec, desiredRotDeg, exactCF, usedMapAnchor = resolveStepTargetCFrame(step)
@@ -1656,6 +1657,14 @@ local function executePlaceStep(step, token)
     local attempts = 0
     local loggedWait = false
     while isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.MatchEnded do
+        -- Re-resolve target CFrame if map anchor was not yet available on initial check
+        if not usedMapAnchor and type(step.relPos) == "table" then
+            local dv, dr, ecf, uMap = resolveStepTargetCFrame(step)
+            if dv and ecf then
+                desiredVec, desiredRotDeg, exactCF, usedMapAnchor = dv, dr, ecf, uMap
+            end
+        end
+
         -- Check if previous attempt spawned slightly late before firing again
         local lateSpawn = findNewlySpawnedTower()
         if lateSpawn then
@@ -1686,16 +1695,31 @@ local function executePlaceStep(step, token)
                 loggedWait = true
                 addLog(string.format("Waiting for valid placement spot (#%d %s): %s", tonumber(step.unit) or 0, resolvedTower, tostring(areaTag)))
             end
-            task.wait(0.5)
+            task.wait(0.35)
         else
             Hub.LastSpawnedModel = nil
             Hub.ExpectingSpawnName = resolvedTower
             Hub.ExpectingSpawnAt = os.clock()
 
+            if not Hub.TookStepRound or Hub.NeedStepRetry then
+                if type(Hub.EnsureTookStepFn) == "function" then
+                    Hub.EnsureTookStepFn(true)
+                end
+            end
+
             sendStopSettingsHandshake()
+            if findNewlySpawnedTower() then
+                -- Spawned during handshake
+                local earlySpawn = findNewlySpawnedTower()
+                Hub.ExpectingSpawnName = nil
+                Hub.ModelToUnitId[earlySpawn] = step.unit
+                Hub.UnitIdToModel[step.unit] = earlySpawn
+                addLog(string.format("Placed #%d %s (%s)", tonumber(step.unit) or 0, resolvedTower, tostring(areaTag)))
+                return true
+            end
             pcall(SummonTowerRemote.FireServer, SummonTowerRemote, resolvedTower, cf)
 
-            local waitEnd = os.clock() + 1.0
+            local waitEnd = os.clock() + 0.65
             local placedModel = nil
             while os.clock() < waitEnd and isAlive() and Hub.Playing and Hub.PlayToken == token and not Hub.MatchEnded do
                 placedModel = findNewlySpawnedTower()
@@ -1717,7 +1741,7 @@ local function executePlaceStep(step, token)
                 loggedWait = true
                 addLog(string.format("Waiting to place #%d %s (%s)...", tonumber(step.unit) or 0, resolvedTower, tostring(areaTag)))
             end
-            task.wait(0.45)
+            task.wait(0.25)
         end
     end
 
@@ -1840,6 +1864,61 @@ local function executeSellStep(step, token)
     return true
 end
 
+local function ensureTookStepThisRound(forceStep)
+    if Hub.TookStepRound and not forceStep then
+        return true
+    end
+    local charWait = os.clock() + 2.0
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    while isAlive() and (not hum or not hrp) and os.clock() < charWait do
+        task.wait(0.05)
+        char = LocalPlayer.Character
+        hum = char and char:FindFirstChildOfClass("Humanoid")
+        hrp = char and char:FindFirstChild("HumanoidRootPart")
+    end
+    if not hum or not hrp then
+        return false
+    end
+
+    local look = hrp.CFrame.LookVector
+    local dir = Vector3.new(look.X, 0, look.Z)
+    if dir.Magnitude < 0.1 then
+        dir = Vector3.new(1, 0, 0)
+    else
+        dir = dir.Unit
+    end
+
+    local startPos = hrp.Position
+    hum:Move(dir, false)
+    local d1 = os.clock() + 0.28
+    while isAlive() and hrp.Parent and hum.Parent and os.clock() < d1 do
+        if (hrp.Position - startPos).Magnitude >= 2.0 then
+            break
+        end
+        task.wait(0.03)
+    end
+    if hrp.Parent and hum.Parent and (hrp.Position - startPos).Magnitude < 1.2 and isAlive() then
+        hum:Move(-dir, false)
+        local d2 = os.clock() + 0.28
+        while isAlive() and hrp.Parent and hum.Parent and os.clock() < d2 do
+            if (hrp.Position - startPos).Magnitude >= 2.0 then
+                break
+            end
+            task.wait(0.03)
+        end
+    end
+    if hum.Parent then
+        hum:Move(Vector3.zero, false)
+    end
+
+    Hub.TookStepRound = true
+    Hub.NeedStepRetry = false
+    return true
+end
+Hub.EnsureTookStepFn = ensureTookStepThisRound
+
 local function startPlayback()
     if Hub.Playing then
         return
@@ -1871,6 +1950,10 @@ local function startPlayback()
                 break
             end
             task.wait(0.2)
+        end
+
+        if isAlive() and Hub.Playing and Hub.PlayToken == myToken and not Hub.MatchEnded then
+            ensureTookStepThisRound(false)
         end
 
         for i, step in ipairs(Hub.MacroSteps) do
@@ -2153,11 +2236,19 @@ local function tryAutoSkipOpenPrompt(forceImmediate)
         return false
     end
     local now = os.clock()
-    if not forceImmediate and Hub.LastSkipAttemptWave == curWave and (now - (Hub.LastSkipAttemptAt or 0)) < 1.8 then
-        return false
+    if not forceImmediate then
+        if Hub.LastSkipVoteId and Hub.LastSkipHandledVoteId == Hub.LastSkipVoteId then
+            return false
+        end
+        if Hub.LastSkipAttemptWave == curWave and (now - (Hub.LastSkipAttemptAt or 0)) < 2.2 then
+            return false
+        end
     end
     Hub.LastSkipAttemptWave = curWave
     Hub.LastSkipAttemptAt = now
+    if Hub.LastSkipVoteId then
+        Hub.LastSkipHandledVoteId = Hub.LastSkipVoteId
+    end
 
     fireEndButton(yesBtn)
     if yesBtn.Visible == true and SkipWaveRemote then
@@ -2274,7 +2365,7 @@ local function bindGameRemotes()
             if state == "Start" then
                 spawnTracked(function()
                     task.wait(0.35)
-                    if not isAlive() or Config.AutoModifier == "Off" then
+                    if not isAlive() or Config.AutoModifier == "Off" or Hub.ModifierVotedPrompt then
                         return
                     end
                     local chosen = pickModifierFromData(data)
@@ -2307,12 +2398,21 @@ local function bindGameRemotes()
                 end
                 spawnTracked(function()
                     task.wait(0.2)
-                    if isAlive() and Config.AutoSkip and not parseHoldWavesSet()[getCurrentWave()] then
-                        Hub.LastSkipAttemptWave = getCurrentWave()
-                        Hub.LastSkipAttemptAt = os.clock()
-                        pcall(SkipWaveRemote.FireServer, SkipWaveRemote, true, voteId)
-                        addLog("Auto-skipped Wave " .. tostring(getCurrentWave()) .. ".")
+                    local wNow = getCurrentWave()
+                    if not isAlive() or not Config.AutoSkip or parseHoldWavesSet()[wNow] then
+                        return
                     end
+                    if voteId ~= nil and Hub.LastSkipHandledVoteId == voteId then
+                        return
+                    end
+                    if Hub.LastSkipAttemptWave == wNow and (os.clock() - (Hub.LastSkipAttemptAt or 0)) < 2.2 then
+                        return
+                    end
+                    Hub.LastSkipHandledVoteId = voteId
+                    Hub.LastSkipAttemptWave = wNow
+                    Hub.LastSkipAttemptAt = os.clock()
+                    pcall(SkipWaveRemote.FireServer, SkipWaveRemote, true, voteId)
+                    addLog("Auto-skipped Wave " .. tostring(wNow) .. ".")
                 end)
             end
         end))
@@ -2323,6 +2423,26 @@ local function bindGameRemotes()
         trackConn(GameSpeedRemote.OnClientEvent:Connect(function(speedNum)
             if type(speedNum) == "number" then
                 Hub.LastObservedSpeed = speedNum
+            end
+        end))
+    end
+
+    if Hub.MaxPlacementRemote and Hub.MaxPlacementRemote:IsA("RemoteEvent") and not Hub.BoundRemotes[Hub.MaxPlacementRemote] then
+        Hub.BoundRemotes[Hub.MaxPlacementRemote] = true
+        trackConn(Hub.MaxPlacementRemote.OnClientEvent:Connect(function(_, errMsg)
+            if not isAlive() or type(errMsg) ~= "string" or errMsg == "" then
+                return
+            end
+            local lowerMsg = errMsg:lower()
+            if lowerMsg:find("step", 1, true) then
+                Hub.TookStepRound = false
+                Hub.NeedStepRetry = true
+            end
+            local now = os.clock()
+            if Hub.LastPlacementWarnMsg ~= errMsg or (now - (Hub.LastPlacementWarnAt or 0)) >= 4.0 then
+                Hub.LastPlacementWarnMsg = errMsg
+                Hub.LastPlacementWarnAt = now
+                addLog("Game placement warning: " .. errMsg)
             end
         end))
     end
@@ -4163,6 +4283,13 @@ trackConn(UI.UnloadBtn.MouseButton1Click:Connect(function()
     Hub:Unload({ fromReload = false })
 end))
 
+trackConn(LocalPlayer.CharacterAdded:Connect(function()
+    if not isAlive() then
+        return
+    end
+    Hub.TookStepRound = false
+end))
+
 -- Anti-AFK Binding
 trackConn(LocalPlayer.Idled:Connect(function()
     if not isAlive() or not Config.AntiAFK then
@@ -4239,6 +4366,10 @@ spawnTracked(function()
                 Hub.SpeedCheckedRound = false
                 Hub.AutoPlayAttemptedRound = false
                 Hub.ModifierVotedPrompt = false
+                Hub.LastSkipHandledVoteId = nil
+                Hub.LastSkipAttemptWave = nil
+                Hub.TookStepRound = false
+                Hub.NeedStepRetry = false
                 table.clear(speedSeenCycle)
                 speedTogglesDone = 0
                 addLog("Round reset detected — ready for next match.")
@@ -4271,6 +4402,10 @@ spawnTracked(function()
                     Hub.SpeedCheckedRound = false
                     Hub.AutoPlayAttemptedRound = false
                     Hub.ModifierVotedPrompt = false
+                Hub.LastSkipHandledVoteId = nil
+                Hub.LastSkipAttemptWave = nil
+                Hub.TookStepRound = false
+                Hub.NeedStepRetry = false
                     table.clear(speedSeenCycle)
                     speedTogglesDone = 0
                     addLog("Round reset detected — ready for next match.")
@@ -4278,10 +4413,10 @@ spawnTracked(function()
             end
             prevWave = curWave
 
-            -- Auto-Play Macro (waits up to 0.5s after Wave 1 transition or until Hotbar is populated so it never races)
+            -- Auto-Play Macro (starts immediately once Hotbar is populated, or after 0.3s settle)
             if activeMatchNow and Config.AutoPlayMacro and not Hub.AutoPlayAttemptedRound and #Hub.MacroSteps > 0 and not Hub.Playing and not Hub.Recording then
                 local bySlot = getHotbarMap()
-                local settled = ((os.clock() - (Hub.MatchStartTime or 0)) >= 0.5) or (next(bySlot) ~= nil)
+                local settled = (next(bySlot) ~= nil) or ((os.clock() - (Hub.MatchStartTime or 0)) >= 0.3)
                 if settled then
                     Hub.AutoPlayAttemptedRound = true
                     addLog("Match active — auto-starting macro.")
