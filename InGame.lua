@@ -2264,30 +2264,58 @@ local KNOWN_MODIFIER_KEYS = {
 
 local function resolveEffectiveVoteArgs()
     local mapKey = tostring(Config.MapKey or "1")
-    local nightArg = Config.NightNum
-    local diffIdx = Config.DiffIdx
+    local nightArg = math.floor(tonumber(Config.NightNum) or 1)
+    local diffIdx = math.floor(tonumber(Config.DiffIdx) or 1)
     local vf = getValuesFolder()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local gs = pg and pg:FindFirstChild("GameSelection")
+
     local isEndless = vf and vf:FindFirstChild("Endless") and vf.Endless.Value == true
     local isSummer = vf and vf:FindFirstChild("Summer") and vf.Summer.Value == true
     local isMilitary = vf and vf:FindFirstChild("Military") and vf.Military.Value == true
     local isChristmas = vf and vf:FindFirstChild("Christmas") and vf.Christmas.Value == true
 
+    if gs then
+        local endlessF = gs:FindFirstChild("EndlessGameSelection")
+        local endlessXmasF = gs:FindFirstChild("EndlessChristmassGameSelection")
+        local summerF = gs:FindFirstChild("SummerGameSelectionFrame")
+        local milF = gs:FindFirstChild("MilitaryGameSelectionFrame")
+        local xmasF = gs:FindFirstChild("ChristmasGameSelectionFrame")
+        if endlessXmasF and endlessXmasF:IsA("GuiObject") and endlessXmasF.Visible then
+            isEndless = true
+            isChristmas = true
+        elseif endlessF and endlessF:IsA("GuiObject") and endlessF.Visible then
+            isEndless = true
+        elseif xmasF and xmasF:IsA("GuiObject") and xmasF.Visible then
+            isChristmas = true
+        elseif summerF and summerF:IsA("GuiObject") and summerF.Visible then
+            isSummer = true
+        elseif milF and milF:IsA("GuiObject") and milF.Visible then
+            isMilitary = true
+        end
+    end
+
     if isEndless then
         mapKey = "99"
     elseif isSummer then
         mapKey = "199"
+        nightArg = math.clamp(nightArg, 1, 5)
     elseif isMilitary then
         mapKey = "299"
+        nightArg = math.clamp(nightArg, 1, 5)
     elseif isChristmas then
         if mapKey == "2" or mapKey == "49_2" then
             mapKey = "49_2"
         else
             mapKey = "49"
         end
+        nightArg = math.clamp(nightArg, 1, 5)
         -- Christmas maps only support Easy (1) and Nightmare (5)
         if diffIdx >= 2 and diffIdx <= 4 then
             diffIdx = (diffIdx <= 2) and 1 or 5
         end
+    else
+        nightArg = math.clamp(nightArg, 1, 6)
     end
 
     -- Christmas Endless acts map 1..6 -> 49..54 per GameSelection.lcl
@@ -2338,8 +2366,32 @@ local function castVoteNow(fromLoop)
     local mapKey, nightArg, diffIdx = resolveEffectiveVoteArgs()
     local ok, err = pcall(VoteRemote.FireServer, VoteRemote, mapKey, nightArg, diffIdx)
     if ok then
+        -- Match GameSelection.lcl PlayButton UI transition so VotesFrame shows immediately on screen
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local gs = pg and pg:FindFirstChild("GameSelection")
+        if gs then
+            for _, frameName in ipairs({ "GameSelectionFrame", "SummerGameSelectionFrame", "MilitaryGameSelectionFrame", "ChristmasGameSelectionFrame" }) do
+                local f = gs:FindFirstChild(frameName)
+                local m = f and f:FindFirstChild("Main")
+                if m and m:IsA("GuiObject") then
+                    m.Visible = false
+                end
+            end
+            for _, frameName in ipairs({ "EndlessGameSelection", "EndlessChristmassGameSelection" }) do
+                local f = gs:FindFirstChild(frameName)
+                if f and f:IsA("GuiObject") then
+                    f.Visible = false
+                end
+            end
+            local vfFrame = gs:FindFirstChild("VotesFrame")
+            if vfFrame and vfFrame:IsA("GuiObject") then
+                vfFrame.Visible = true
+            end
+        end
+
         local sig = tostring(mapKey) .. ":" .. tostring(nightArg) .. ":" .. tostring(diffIdx)
         local now = os.clock()
+        Hub.LastVoteAttemptAt = now
         if (not fromLoop) or sig ~= Hub.LastVoteSignature or (now - (Hub.LastVoteLogAt or 0)) >= 6.0 then
             Hub.LastVoteSignature = sig
             Hub.LastVoteLogAt = now
@@ -3879,8 +3931,8 @@ local MAP_OPTIONS = {
     { Label = "Endless (99)", Key = "99" },
     { Label = "Summer (199)", Key = "199" },
     { Label = "Military (299)", Key = "299" },
-    { Label = "Christmas Pt1 (49)", Key = "49" },
-    { Label = "Christmas Pt2 (49_2)", Key = "49_2" },
+    { Label = "Christmas Game 1 (49)", Key = "49" },
+    { Label = "Christmas Game 2 (49_2)", Key = "49_2" },
 }
 local DIFF_OPTIONS = {
     { Label = "Easy (1)", Id = 1 },
@@ -4702,8 +4754,9 @@ spawnTracked(function()
 
             -- Auto Vote during GameSelection (works on initial arrival, already-open voting, or toggle ON)
             if Config.AutoVote and not Hub.VotedRound and isVotingScreenOpen() and VoteRemote then
-                if (os.clock() - lastVoteAttempt) >= 1.25 then
-                    lastVoteAttempt = os.clock()
+                local nowClk = os.clock()
+                if (nowClk - math.max(lastVoteAttempt, Hub.LastVoteAttemptAt or 0)) >= 1.25 then
+                    lastVoteAttempt = nowClk
                     castVoteNow(true)
                 end
             end
