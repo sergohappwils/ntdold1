@@ -55,7 +55,7 @@ local LOADER_SETTINGS_BAK = HUB_DIR .. "/loader_settings.json.bak"
 local LOBBY_SETTINGS_FILE = HUB_DIR .. "/lobby_settings.json"
 local LOBBY_SETTINGS_BAK = HUB_DIR .. "/lobby_settings.json.bak"
 local GUI_NAME = "FNTD_Lobby_Hub"
-local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/YOUR_USERNAME/fntdscripts/main/"
+local DEFAULT_REPO_BASE = "https://raw.githubusercontent.com/sergohappwils/ntdold1/refs/heads/main/"
 
 local Hub = {
     Alive = true,
@@ -179,12 +179,14 @@ end
 -- Shared Loader Settings (synchronized with Loader & InGame)
 local function readLoaderSettings()
     local d = readJsonWithBackup(LOADER_SETTINGS_FILE, LOADER_SETTINGS_BAK) or {}
+    local rawRepo = (type(d.repoBase) == "string" and d.repoBase ~= "" and not d.repoBase:find("YOUR_USERNAME", 1, true)) and d.repoBase
+        or ((type(ENV.FNTD_REPO_BASE) == "string" and ENV.FNTD_REPO_BASE ~= "" and not ENV.FNTD_REPO_BASE:find("YOUR_USERNAME", 1, true)) and ENV.FNTD_REPO_BASE or DEFAULT_REPO_BASE)
     return {
         autoExecute = (d.autoExecute ~= false),
         userUnloaded = (d.userUnloaded == true),
         loadDelaySec = math.clamp(math.floor((tonumber(d.loadDelaySec) or 10) + 0.5), 6, 60),
         forcePlace = type(d.forcePlace) == "string" and d.forcePlace or "",
-        repoBase = (type(d.repoBase) == "string" and d.repoBase ~= "") and d.repoBase or (ENV.FNTD_REPO_BASE or DEFAULT_REPO_BASE),
+        repoBase = rawRepo,
     }
 end
 
