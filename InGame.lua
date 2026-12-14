@@ -29,6 +29,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
+local PathfindingService = game:GetService("PathfindingService")
 local VirtualUser = game:GetService("VirtualUser")
 local StarterGui = game:GetService("StarterGui")
 
@@ -353,6 +354,7 @@ local Config = {
     EndDelaySec = 1.5,
     TimingMode = "Wave + Cash (Sell Timed)",
     AutoPlayMacro = false,
+    AutoWalkOnStart = true,
     UnitMatchMode = "Name -> Slot Fallback",
     SkipMissingUnits = true,
     AllowPlacementFallbacks = false,
@@ -368,7 +370,7 @@ local function loadInGameConfig()
     if not s then
         return
     end
-    local boolKeys = { "AutoVote", "AutoSkip", "AutoPlayMacro", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
+    local boolKeys = { "AutoVote", "AutoSkip", "AutoPlayMacro", "AutoWalkOnStart", "SkipMissingUnits", "AllowPlacementFallbacks", "AutoLoadByMap", "AntiAFK" }
     for _, k in ipairs(boolKeys) do
         if s[k] ~= nil then
             Config[k] = (s[k] == true)
@@ -1702,8 +1704,8 @@ local function executePlaceStep(step, token)
             Hub.ExpectingSpawnAt = os.clock()
 
             if not Hub.TookStepRound or Hub.NeedStepRetry then
-                if type(Hub.EnsureTookStepFn) == "function" then
-                    Hub.EnsureTookStepFn(true)
+                if Config.AutoWalkOnStart and type(Hub.EnsureTookStepFn) == "function" then
+                    Hub.EnsureTookStepFn(Hub.NeedStepRetry == true)
                 end
             end
 
@@ -1865,57 +1867,276 @@ local function executeSellStep(step, token)
 end
 
 local function ensureTookStepThisRound(forceStep)
+    if not Config.AutoWalkOnStart and not forceStep then
+        return true
+    end
+    if not Config.AutoWalkOnStart and forceStep then
+        return false
+    end
     if Hub.TookStepRound and not forceStep then
         return true
     end
-    local charWait = os.clock() + 2.0
-    local char = LocalPlayer.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    while isAlive() and (not hum or not hrp) and os.clock() < charWait do
-        task.wait(0.05)
-        char = LocalPlayer.Character
-        hum = char and char:FindFirstChildOfClass("Humanoid")
-        hrp = char and char:FindFirstChild("HumanoidRootPart")
-    end
-    if not hum or not hrp then
-        return false
-    end
-
-    local look = hrp.CFrame.LookVector
-    local dir = Vector3.new(look.X, 0, look.Z)
-    if dir.Magnitude < 0.1 then
-        dir = Vector3.new(1, 0, 0)
-    else
-        dir = dir.Unit
-    end
-
-    local startPos = hrp.Position
-    hum:Move(dir, false)
-    local d1 = os.clock() + 0.28
-    while isAlive() and hrp.Parent and hum.Parent and os.clock() < d1 do
-        if (hrp.Position - startPos).Magnitude >= 2.0 then
-            break
+    if Hub.AutoWalkRunning then
+        local wDead = os.clock() + 5.0
+        while isAlive() and Hub.AutoWalkRunning and os.clock() < wDead do
+            task.wait(0.05)
         end
-        task.wait(0.03)
+        if Hub.TookStepRound and not forceStep then
+            return true
+        end
     end
-    if hrp.Parent and hum.Parent and (hrp.Position - startPos).Magnitude < 1.2 and isAlive() then
-        hum:Move(-dir, false)
-        local d2 = os.clock() + 0.28
-        while isAlive() and hrp.Parent and hum.Parent and os.clock() < d2 do
-            if (hrp.Position - startPos).Magnitude >= 2.0 then
+
+    Hub.AutoWalkRunning = true
+    local okWalk, walkedOk = pcall(function()
+        local charWait = os.clock() + 3.0
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        while isAlive() and (not hum or not hrp) and os.clock() < charWait do
+            task.wait(0.05)
+            char = LocalPlayer.Character
+            hum = char and char:FindFirstChildOfClass("Humanoid")
+            hrp = char and char:FindFirstChild("HumanoidRootPart")
+        end
+        if not (char and hum and hrp and hum.Parent and hrp.Parent) then
+            return false
+        end
+
+        -- Wait out spawn / teleport freeze (WalkSpeed == 0)
+        local freezeWait = os.clock() + 1.5
+        while isAlive() and hum.Parent and hum.WalkSpeed <= 0.1 and os.clock() < freezeWait do
+            task.wait(0.05)
+        end
+        if not (isAlive() and hrp.Parent and hum.Parent) then
+            return false
+        end
+
+        -- Wait briefly for workspace.Map ground geometry to exist
+        local mapWait = os.clock() + 2.5
+        while isAlive() and not workspace:FindFirstChild("Map") and os.clock() < mapWait do
+            task.wait(0.05)
+        end
+
+        local walkRayParams = RaycastParams.new()
+        walkRayParams.FilterType = Enum.RaycastFilterType.Exclude
+        local exc = { char }
+        for _, fName in ipairs({ "Enemies", "Towers", "TowerHelpers", "Summoner", "Visuals" }) do
+            local f = workspace:FindFirstChild(fName)
+            if f then
+                table.insert(exc, f)
+            end
+        end
+        walkRayParams.FilterDescendantsInstances = exc
+
+        local standOffset = hum.HipHeight + hrp.Size.Y * 0.5
+        local originPos = hrp.Position
+        local originY = originPos.Y
+
+        local function getSafeGroundY(px, refY, pz)
+            local hit = workspace:Raycast(Vector3.new(px, refY + 8, pz), Vector3.new(0, -24, 0), walkRayParams)
+            if not hit or not hit.Instance or not hit.Instance.CanCollide then
+                return nil
+            end
+            if math.abs(hit.Position.Y - refY) > 10 then
+                return nil
+            end
+            return hit.Position.Y
+        end
+
+        local function walkSegmentSafe(segTarget, targetXZ, stopRadSq, segRadSq, segDeadline)
+            local lastPos = hrp.Position
+            local lastProgress = os.clock()
+            local nextMoveAt = 0
+            local sidestepCount = 0
+
+            while isAlive() and hrp.Parent and hum.Parent and not Hub.MatchEnded do
+                if not Config.AutoWalkOnStart then
+                    pcall(hum.MoveTo, hum, hrp.Position)
+                    return "abort"
+                end
+                local cur = hrp.Position
+                if cur.Y < (originY - 12) then
+                    -- Prevent falling off map
+                    pcall(hum.MoveTo, hum, originPos)
+                    return "unsafe"
+                end
+
+                local dx = targetXZ.X - cur.X
+                local dz = targetXZ.Z - cur.Z
+                if (dx * dx + dz * dz) <= stopRadSq then
+                    return "arrived"
+                end
+                local sdx = segTarget.X - cur.X
+                local sdz = segTarget.Z - cur.Z
+                if (sdx * sdx + sdz * sdz) <= segRadSq then
+                    return "segment"
+                end
+
+                -- Look ahead 2.8 studs to ensure solid walkable ground (never walk off ledge/void)
+                local flat = Vector3.new(sdx, 0, sdz)
+                if flat.Magnitude > 0.5 then
+                    local probe = cur + flat.Unit * 2.8
+                    if not getSafeGroundY(probe.X, cur.Y, probe.Z) then
+                        pcall(hum.MoveTo, hum, cur)
+                        return "unsafe"
+                    end
+                end
+
+                local now = os.clock()
+                if now >= segDeadline then
+                    return "timeout"
+                end
+                if now >= nextMoveAt then
+                    pcall(hum.MoveTo, hum, segTarget)
+                    nextMoveAt = now + 0.9
+                end
+
+                if (cur - lastPos).Magnitude >= 0.45 then
+                    lastPos = cur
+                    lastProgress = now
+                elseif (now - lastProgress) >= 0.55 then
+                    sidestepCount = sidestepCount + 1
+                    lastProgress = now
+                    if sidestepCount == 1 then
+                        hum.Jump = true
+                    elseif sidestepCount >= 2 then
+                        if flat.Magnitude > 0.2 then
+                            local dir = flat.Unit
+                            local sideSign = (sidestepCount % 2 == 0) and 1 or -1
+                            local sidePt = cur + Vector3.new(-dir.Z * sideSign, 0, dir.X * sideSign) * 4.0
+                            if getSafeGroundY(sidePt.X, cur.Y, sidePt.Z) then
+                                pcall(hum.MoveTo, hum, sidePt)
+                                task.wait(0.25)
+                            end
+                        end
+                        return "stuck"
+                    end
+                    pcall(hum.MoveTo, hum, segTarget)
+                end
+                task.wait(0.04)
+            end
+            return "abort"
+        end
+
+        local function tryPathfindTo(destXZ)
+            local gy = getSafeGroundY(destXZ.X, originY, destXZ.Z)
+            if not gy then
+                return false
+            end
+            local destPos = Vector3.new(destXZ.X, gy + standOffset, destXZ.Z)
+            local okPath, path = pcall(function()
+                local p = PathfindingService:CreatePath({
+                    AgentRadius = 2.0,
+                    AgentHeight = 5,
+                    AgentCanJump = true,
+                    WaypointSpacing = 6.0,
+                })
+                p:ComputeAsync(hrp.Position, destPos)
+                return p
+            end)
+            if not (okPath and path and path.Status == Enum.PathStatus.Success) then
+                return false
+            end
+            local wps = path:GetWaypoints()
+            if #wps < 2 then
+                return false
+            end
+
+            for i = 2, #wps do
+                if not isAlive() or not hrp.Parent or not hum.Parent or not Config.AutoWalkOnStart or Hub.MatchEnded then
+                    return false
+                end
+                local wp = wps[i]
+                if not getSafeGroundY(wp.Position.X, wp.Position.Y, wp.Position.Z) then
+                    return false
+                end
+                if wp.Action == Enum.PathWaypointAction.Jump then
+                    hum.Jump = true
+                end
+                local wpReachSq = (i < #wps) and 14.0 or 9.0
+                local res = walkSegmentSafe(wp.Position, destXZ, 9.0, wpReachSq, os.clock() + 3.0)
+                if res == "arrived" then
+                    return true
+                elseif res == "abort" or res == "unsafe" or res == "stuck" or res == "timeout" then
+                    return (hrp.Position - originPos).Magnitude >= 8.0
+                end
+            end
+            return (hrp.Position - originPos).Magnitude >= 8.0
+        end
+
+        -- Build safe navigable map destinations around spawn / TowerArea
+        local candidates = {}
+        local mapFolder = workspace:FindFirstChild("Map")
+        if mapFolder then
+            for _, desc in ipairs(mapFolder:GetDescendants()) do
+                if desc:IsA("BasePart") and desc.Parent and desc.Parent.Name == "TowerArea" and desc.Size.X >= 4 and desc.Size.Z >= 4 then
+                    local d = (desc.Position - originPos).Magnitude
+                    if d >= 10 and d <= 44 and math.abs(desc.Position.Y - originY) <= 8 then
+                        if getSafeGroundY(desc.Position.X, originY, desc.Position.Z) then
+                            table.insert(candidates, desc.Position)
+                        end
+                    end
+                end
+            end
+        end
+        for _, rad in ipairs({ 14, 18, 10, 24 }) do
+            for k = 0, 7 do
+                local ang = (k / 8) * math.pi * 2
+                local px = originPos.X + math.cos(ang) * rad
+                local pz = originPos.Z + math.sin(ang) * rad
+                local gy = getSafeGroundY(px, originY, pz)
+                if gy then
+                    table.insert(candidates, Vector3.new(px, gy + standOffset, pz))
+                end
+            end
+        end
+
+        addLog("Auto-Walk (Pathfind) moving around spawn...")
+        local legsDone = 0
+        for _, targetPt in ipairs(candidates) do
+            if not isAlive() or not Config.AutoWalkOnStart or Hub.MatchEnded then
                 break
             end
-            task.wait(0.03)
+            if tryPathfindTo(targetPt) then
+                legsDone = legsDone + 1
+                if (hrp.Position - originPos).Magnitude >= 9.0 and legsDone >= 1 then
+                    break
+                end
+            end
+            if (hrp.Position - originPos).Magnitude >= 10.0 then
+                break
+            end
+            if legsDone >= 2 then
+                break
+            end
         end
-    end
-    if hum.Parent then
-        hum:Move(Vector3.zero, false)
-    end
 
-    Hub.TookStepRound = true
-    Hub.NeedStepRetry = false
-    return true
+        -- Fallback straight safe walk if Pathfinding navmesh failed on all candidates
+        if (hrp.Position - originPos).Magnitude < 6.0 and isAlive() and hrp.Parent and hum.Parent and Config.AutoWalkOnStart then
+            for _, targetPt in ipairs(candidates) do
+                local res = walkSegmentSafe(targetPt, targetPt, 9.0, 9.0, os.clock() + 1.8)
+                if res == "arrived" or (hrp.Position - originPos).Magnitude >= 7.0 then
+                    break
+                end
+            end
+        end
+
+        if hum.Parent and hrp.Parent then
+            pcall(hum.MoveTo, hum, hrp.Position)
+        end
+
+        local movedDist = (hrp.Position - originPos).Magnitude
+        if movedDist >= 3.0 then
+            Hub.TookStepRound = true
+            Hub.NeedStepRetry = false
+            addLog(string.format("Auto-Walk complete (%.1f studs).", movedDist))
+            return true
+        end
+        return false
+    end)
+
+    Hub.AutoWalkRunning = false
+    return okWalk and walkedOk == true
 end
 Hub.EnsureTookStepFn = ensureTookStepThisRound
 
@@ -1952,7 +2173,7 @@ local function startPlayback()
             task.wait(0.2)
         end
 
-        if isAlive() and Hub.Playing and Hub.PlayToken == myToken and not Hub.MatchEnded then
+        if isAlive() and Hub.Playing and Hub.PlayToken == myToken and not Hub.MatchEnded and Config.AutoWalkOnStart then
             ensureTookStepThisRound(false)
         end
 
@@ -3399,6 +3620,18 @@ addCheckRow(MacroOptsCard, "Auto-Play Macro on Match Start", Config.AutoPlayMacr
     end
 end, C.Green)
 
+addCheckRow(MacroOptsCard, "Auto-Walk on Round Start (Pathfind)", Config.AutoWalkOnStart, function(state)
+    Config.AutoWalkOnStart = state
+    saveInGameConfig()
+    addLog("Auto-Walk -> " .. (state and "ENABLED" or "DISABLED"))
+    if state and isMatchActive() and not Hub.TookStepRound and not Hub.AutoWalkRunning then
+        Hub.AutoWalkAttemptedRound = true
+        spawnTracked(function()
+            ensureTookStepThisRound(false)
+        end)
+    end
+end, C.Green)
+
 addCycleRow(MacroOptsCard, "Unit Resolution", UNIT_MATCH_MODES, function(v)
     return v
 end, function(v)
@@ -4288,6 +4521,7 @@ trackConn(LocalPlayer.CharacterAdded:Connect(function()
         return
     end
     Hub.TookStepRound = false
+    Hub.AutoWalkAttemptedRound = false
 end))
 
 -- Anti-AFK Binding
@@ -4369,6 +4603,7 @@ spawnTracked(function()
                 Hub.LastSkipHandledVoteId = nil
                 Hub.LastSkipAttemptWave = nil
                 Hub.TookStepRound = false
+                Hub.AutoWalkAttemptedRound = false
                 Hub.NeedStepRetry = false
                 table.clear(speedSeenCycle)
                 speedTogglesDone = 0
@@ -4405,6 +4640,7 @@ spawnTracked(function()
                 Hub.LastSkipHandledVoteId = nil
                 Hub.LastSkipAttemptWave = nil
                 Hub.TookStepRound = false
+                Hub.AutoWalkAttemptedRound = false
                 Hub.NeedStepRetry = false
                     table.clear(speedSeenCycle)
                     speedTogglesDone = 0
@@ -4412,6 +4648,14 @@ spawnTracked(function()
                 end
             end
             prevWave = curWave
+
+            -- Auto-Walk on Round Start (runs cleanly once per round even if Auto-Play is OFF)
+            if activeMatchNow and Config.AutoWalkOnStart and not Hub.AutoWalkAttemptedRound and not Hub.TookStepRound and not Hub.AutoWalkRunning then
+                Hub.AutoWalkAttemptedRound = true
+                spawnTracked(function()
+                    ensureTookStepThisRound(false)
+                end)
+            end
 
             -- Auto-Play Macro (starts immediately once Hotbar is populated, or after 0.3s settle)
             if activeMatchNow and Config.AutoPlayMacro and not Hub.AutoPlayAttemptedRound and #Hub.MacroSteps > 0 and not Hub.Playing and not Hub.Recording then
